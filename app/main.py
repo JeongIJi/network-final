@@ -10,6 +10,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 
+from alerts import AlertEngine
 from store import Store
 from validate import parse_and_validate
 
@@ -36,6 +37,7 @@ def now_ms() -> int:
 
 
 store = Store()
+alert_engine = AlertEngine(store)
 
 # ── 기기 목록 (메모리) ─────────────────────────────
 devices: dict[str, dict] = {}
@@ -81,7 +83,7 @@ def handle_message(topic: str, payload: bytes):
     t = now_ms()
 
     if tail is None:
-        # 측정값: 검증을 통과한 것만 저장
+        # 측정값: 검증을 통과한 것만 저장 · 경보 판정
         m = parse_and_validate(dtype, payload)
         with devices_lock:
             stats["received"] += 1
@@ -92,6 +94,7 @@ def handle_message(topic: str, payload: bytes):
             stats["valid"] += 1
             d["last_seen"] = t
         store.add_reading(device_id, m["seq"], m["ts"], t, m["data"])
+        alert_engine.on_reading(device_id, dtype, room, m["data"], t)
     elif tail == "status":
         with devices_lock:
             d = register_device(room, dtype, device_id)
@@ -100,7 +103,6 @@ def handle_message(topic: str, payload: bytes):
 
 
 # ── 기기 상태 판정 (계약서 3절) ─────────────────────
-# stale 판정 기준(밀리초). None 이면 stale 판정을 하지 않는다
 STALE_MS = {"vent": 90_000, "door": None}
 STALE_DEFAULT_MS = 30_000
 
@@ -116,6 +118,18 @@ def device_status(d: dict) -> str:
     return "online"
 
 
+# ── 1초 타이머: 문 열림 120초 검사 ───────────────────
+stop_event = threading.Event()
+
+
+def ticker():
+    while not stop_event.wait(1.0):
+        try:
+            alert_engine.tick()
+        except Exception as e:
+            print(f"[tick] 오류: {e!r}", flush=True)
+
+
 # ── MQTT 시작·종료 ────────────────────────────────
 mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
                           client_id=f"bridge-{secrets.token_hex(4)}")
@@ -129,7 +143,9 @@ async def lifespan(app: FastAPI):
     mqtt_client.reconnect_delay_set(min_delay=1, max_delay=5)
     mqtt_client.connect_async(MQTT_HOST, MQTT_PORT, keepalive=30)
     mqtt_client.loop_start()
+    threading.Thread(target=ticker, daemon=True).start()
     yield
+    stop_event.set()
     mqtt_client.loop_stop()
     mqtt_client.disconnect()
 
@@ -216,6 +232,15 @@ def get_readings(
             raise HTTPException(status_code=422, detail="bad cursor")
     items, nxt = store.query_readings(device_id, from_, to, cur, limit)
     return {"items": items, "next": nxt}
+
+
+@app.get("/api/v1/alerts")
+def get_alerts(
+    from_: int | None = Query(None, alias="from"),
+    to: int | None = None,
+    user: dict = Depends(current_user),
+):
+    return {"items": store.query_alerts(from_, to)}
 
 
 # 확인용 (계약서에 없는 추가 API): 받은 수 · 버린 수 · 저장된 수
