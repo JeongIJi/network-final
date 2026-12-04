@@ -1,4 +1,3 @@
-import json
 import os
 import secrets
 import threading
@@ -7,9 +6,12 @@ from contextlib import asynccontextmanager
 
 import jwt
 import paho.mqtt.client as mqtt
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
+
+from store import Store
+from validate import parse_and_validate
 
 # ── 설정 ─────────────────────────────────────────
 JWT_SECRET = os.environ.get("JWT_SECRET") or secrets.token_hex(32)
@@ -33,22 +35,22 @@ def now_ms() -> int:
     return int(time.time() * 1000)
 
 
+store = Store()
+
 # ── 기기 목록 (메모리) ─────────────────────────────
-# device_id → {"device_id", "type", "room", "last_status", "last_seen"}
 devices: dict[str, dict] = {}
-devices_lock = threading.Lock()  # paho 스레드와 API 스레드가 함께 쓰므로 잠금
-stats = {"received": 0, "bad_json": 0}
+devices_lock = threading.Lock()
+stats = {"received": 0, "valid": 0, "invalid": 0}
 
 
 def register_device(room: str, dtype: str, device_id: str) -> dict:
-    """처음 보는 기기면 목록에 추가하고, 그 기기의 항목을 돌려준다."""
     d = devices.get(device_id)
     if d is None:
         d = {"device_id": device_id, "type": dtype, "room": room,
              "last_status": None, "last_seen": None}
         devices[device_id] = d
     else:
-        d["room"] = room  # 방이 바뀌어도 최신 토픽 기준으로 맞춘다
+        d["room"] = room
     return d
 
 
@@ -57,7 +59,6 @@ def on_connect(client, userdata, flags, reason_code, properties):
     if reason_code.is_failure:
         print(f"[mqtt] 접속 실패: {reason_code}", flush=True)
         return
-    # 재접속할 때마다 다시 구독해야 하므로 여기서 구독한다
     client.subscribe(f"{PREFIX}/#", qos=1)
     print(f"[mqtt] 접속 성공, 구독: {PREFIX}/#", flush=True)
 
@@ -65,7 +66,7 @@ def on_connect(client, userdata, flags, reason_code, properties):
 def on_message(client, userdata, msg):
     try:
         handle_message(msg.topic, msg.payload)
-    except Exception as e:  # 메시지 하나 때문에 수신이 멈추지 않도록
+    except Exception as e:
         print(f"[mqtt] 처리 오류 {msg.topic}: {e!r}", flush=True)
 
 
@@ -79,21 +80,23 @@ def handle_message(topic: str, payload: bytes):
     tail = parts[3] if len(parts) >= 4 else None
     t = now_ms()
 
-    with devices_lock:
-        stats["received"] += 1
-        d = register_device(room, dtype, device_id)
-
-        if tail is None:
-            # 측정값: 지금은 JSON 인지만 확인 (검증·저장은 다음 단계)
-            try:
-                json.loads(payload)
-            except ValueError:
-                stats["bad_json"] += 1
+    if tail is None:
+        # 측정값: 검증을 통과한 것만 저장
+        m = parse_and_validate(dtype, payload)
+        with devices_lock:
+            stats["received"] += 1
+            d = register_device(room, dtype, device_id)
+            if m is None:
+                stats["invalid"] += 1
                 return
+            stats["valid"] += 1
             d["last_seen"] = t
-        elif tail == "status":
+        store.add_reading(device_id, m["seq"], m["ts"], t, m["data"])
+    elif tail == "status":
+        with devices_lock:
+            d = register_device(room, dtype, device_id)
             d["last_status"] = payload.decode("utf-8", "replace").strip()
-        # cmd · ack 는 나중 단계에서 처리
+    # cmd · ack 는 나중 단계에서 처리
 
 
 def device_status(d: dict) -> str:
@@ -114,7 +117,6 @@ async def lifespan(app: FastAPI):
     mqtt_client.on_connect = on_connect
     mqtt_client.on_message = on_message
     mqtt_client.reconnect_delay_set(min_delay=1, max_delay=5)
-    # connect_async + loop_start: 브로커가 아직 안 떠 있어도 뒤에서 계속 재시도한다
     mqtt_client.connect_async(MQTT_HOST, MQTT_PORT, keepalive=30)
     mqtt_client.loop_start()
     yield
@@ -135,7 +137,6 @@ bearer = HTTPBearer(auto_error=False)
 
 
 def decode_token(token: str) -> dict:
-    """토큰을 풀어 내용을 돌려준다. 위조·만료·형식 오류면 401."""
     try:
         payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALG])
     except jwt.PyJWTError:
@@ -146,14 +147,12 @@ def decode_token(token: str) -> dict:
 
 
 def current_user(cred: HTTPAuthorizationCredentials | None = Depends(bearer)) -> dict:
-    """Authorization: Bearer <토큰> 을 검사한다. 없으면 401."""
     if cred is None:
         raise HTTPException(status_code=401, detail="missing token")
     return decode_token(cred.credentials)
 
 
 def manager_only(user: dict = Depends(current_user)) -> dict:
-    """manager 만 통과. viewer 면 403."""
     if user["role"] != "manager":
         raise HTTPException(status_code=403, detail="manager only")
     return user
@@ -184,3 +183,35 @@ def list_devices(user: dict = Depends(current_user)):
              "status": device_status(d), "last_seen": d["last_seen"]}
             for d in sorted(devices.values(), key=lambda x: x["device_id"])
         ]
+
+
+@app.get("/api/v1/readings")
+def get_readings(
+    device_id: str,
+    from_: int | None = Query(None, alias="from"),
+    to: int | None = None,
+    limit: int = Query(1000, ge=1, le=10000),
+    cursor: str | None = None,
+    user: dict = Depends(current_user),
+):
+    with devices_lock:
+        known = device_id in devices
+    if not known:
+        raise HTTPException(status_code=404, detail="unknown device")
+    cur = None
+    if cursor:
+        try:
+            cur = int(cursor)
+        except ValueError:
+            raise HTTPException(status_code=422, detail="bad cursor")
+    items, nxt = store.query_readings(device_id, from_, to, cur, limit)
+    return {"items": items, "next": nxt}
+
+
+# 확인용 (계약서에 없는 추가 API): 받은 수 · 버린 수 · 저장된 수
+@app.get("/api/v1/stats")
+def get_stats(user: dict = Depends(current_user)):
+    with devices_lock:
+        s = dict(stats)
+    s["stored"] = store.count_readings()
+    return s
