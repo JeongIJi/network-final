@@ -41,6 +41,8 @@ services:
     ports: ["8000:8000"]                                   # 호스트에 여는 유일한 포트
     environment:
       STUDENT_ID: "202301667"
+      MQTT_HOST: mosquitto
+      MQTT_PREFIX: "inu/s27c7"
       MQTT_USER: bridge
       MQTT_PW:   "${BRIDGE_PW:-bridge-dev-pass}"
       JWT_SECRET: "${JWT_SECRET:-}"                        # 비우면 앱이 무작위로 만든다
