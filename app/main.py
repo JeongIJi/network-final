@@ -1,3 +1,5 @@
+import asyncio
+import json
 import os
 import secrets
 import threading
@@ -7,10 +9,12 @@ from contextlib import asynccontextmanager
 import jwt
 import paho.mqtt.client as mqtt
 from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 
 from alerts import AlertEngine
+from events import Broadcaster
 from store import Store
 from validate import parse_and_validate
 
@@ -30,6 +34,8 @@ MQTT_USER = os.environ.get("MQTT_USER", "")
 MQTT_PW = os.environ.get("MQTT_PW", "")
 PREFIX = os.environ.get("MQTT_PREFIX", "").strip("/")
 
+SSE_PING_SEC = 15  # 이 시간 동안 보낼 것이 없으면 연결 유지용 주석을 보낸다
+
 
 def now_ms() -> int:
     """서버 기준 현재 시각(밀리초)."""
@@ -37,7 +43,9 @@ def now_ms() -> int:
 
 
 store = Store()
+broadcaster = Broadcaster()
 alert_engine = AlertEngine(store)
+alert_engine.listeners.append(lambda a: broadcaster.publish("alert", a))
 
 # ── 기기 목록 (메모리) ─────────────────────────────
 devices: dict[str, dict] = {}
@@ -49,7 +57,8 @@ def register_device(room: str, dtype: str, device_id: str) -> dict:
     d = devices.get(device_id)
     if d is None:
         d = {"device_id": device_id, "type": dtype, "room": room,
-             "last_status": None, "last_seen": None}
+             "last_status": None, "last_seen": None,
+             "last_seq": None, "reported_status": None}
         devices[device_id] = d
     else:
         d["room"] = room
@@ -83,7 +92,7 @@ def handle_message(topic: str, payload: bytes):
     t = now_ms()
 
     if tail is None:
-        # 측정값: 검증을 통과한 것만 저장 · 경보 판정
+        # 측정값: 검증을 통과한 것만 저장 · 경보 판정 · SSE
         m = parse_and_validate(dtype, payload)
         with devices_lock:
             stats["received"] += 1
@@ -93,8 +102,13 @@ def handle_message(topic: str, payload: bytes):
                 return
             stats["valid"] += 1
             d["last_seen"] = t
+            is_dup = d["last_seq"] == m["seq"]  # 바로 앞과 같은 seq 면 중복
+            d["last_seq"] = m["seq"]
         store.add_reading(device_id, m["seq"], m["ts"], t, m["data"])
         alert_engine.on_reading(device_id, dtype, room, m["data"], t)
+        if dtype != "imu" and not is_dup:  # imu 는 너무 많아서 SSE 에서 생략
+            broadcaster.publish("reading", {"device_id": device_id, "seq": m["seq"],
+                                            "ts": m["ts"], "data": m["data"]})
     elif tail == "status":
         with devices_lock:
             d = register_device(room, dtype, device_id)
@@ -118,25 +132,39 @@ def device_status(d: dict) -> str:
     return "online"
 
 
-# ── 1초 타이머: 문 열림 120초 검사 ───────────────────
+# ── 1초 타이머: 문 열림 120초 검사 · 상태 변화 SSE ─────────
 stop_event = threading.Event()
+
+
+def check_status_changes():
+    changed = []
+    with devices_lock:
+        for d in devices.values():
+            st = device_status(d)
+            if st != d["reported_status"]:
+                d["reported_status"] = st
+                changed.append({"device_id": d["device_id"], "status": st})
+    for c in changed:
+        broadcaster.publish("status", c)
 
 
 def ticker():
     while not stop_event.wait(1.0):
         try:
             alert_engine.tick()
+            check_status_changes()
         except Exception as e:
             print(f"[tick] 오류: {e!r}", flush=True)
 
 
-# ── MQTT 시작·종료 ────────────────────────────────
+# ── 시작·종료 ────────────────────────────────────
 mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
                           client_id=f"bridge-{secrets.token_hex(4)}")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    broadcaster.bind(asyncio.get_running_loop())
     mqtt_client.username_pw_set(MQTT_USER, MQTT_PW)
     mqtt_client.on_connect = on_connect
     mqtt_client.on_message = on_message
@@ -241,6 +269,32 @@ def get_alerts(
     user: dict = Depends(current_user),
 ):
     return {"items": store.query_alerts(from_, to)}
+
+
+@app.get("/api/v1/events")
+async def events(token: str | None = None):
+    # SSE 는 ?token= 으로만 인증한다 (EventSource 는 헤더를 못 붙인다)
+    if not token:
+        raise HTTPException(status_code=401, detail="missing token")
+    decode_token(token)
+
+    async def stream():
+        q = broadcaster.subscribe()
+        try:
+            yield ": connected\n\n"
+            while True:
+                try:
+                    event, data = await asyncio.wait_for(q.get(), timeout=SSE_PING_SEC)
+                except asyncio.TimeoutError:
+                    yield ": ping\n\n"  # 주석 줄: 연결이 살아 있음을 알리는 용도
+                    continue
+                body = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+                yield f"event: {event}\ndata: {body}\n\n"
+        finally:
+            broadcaster.unsubscribe(q)  # 연결이 끊기면 큐 정리
+
+    return StreamingResponse(stream(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 # 확인용 (계약서에 없는 추가 API): 받은 수 · 버린 수 · 저장된 수
