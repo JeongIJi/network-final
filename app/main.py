@@ -99,10 +99,20 @@ def handle_message(topic: str, payload: bytes):
     # cmd · ack 는 나중 단계에서 처리
 
 
+# ── 기기 상태 판정 (계약서 3절) ─────────────────────
+# stale 판정 기준(밀리초). None 이면 stale 판정을 하지 않는다
+STALE_MS = {"vent": 90_000, "door": None}
+STALE_DEFAULT_MS = 30_000
+
+
 def device_status(d: dict) -> str:
-    """지금은 online / offline 만 판정 (stale 은 다음 단계)."""
+    """offline → stale → online 순서로 판정."""
     if d["last_status"] == "offline":
         return "offline"
+    limit = STALE_MS.get(d["type"], STALE_DEFAULT_MS)
+    if limit is not None and d["last_seen"] is not None:
+        if now_ms() - d["last_seen"] > limit:
+            return "stale"
     return "online"
 
 
