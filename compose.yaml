@@ -29,7 +29,7 @@ services:
     volumes:
       - ./sim.yaml:/config/sim.yaml:ro
     environment:
-      STUDENT_ID: "202612345"                              # ★ 본인 학번
+      STUDENT_ID: "202301667"                              # ★ 본인 학번
       BROKER_USERNAME: sim
       BROKER_PASSWORD: "${SIM_PW:-sim-dev-pass}"
     depends_on: [mosquitto]
@@ -40,7 +40,7 @@ services:
     build: ./app
     ports: ["8000:8000"]                                   # 호스트에 여는 유일한 포트
     environment:
-      STUDENT_ID: "202612345"
+      STUDENT_ID: "202301667"
       MQTT_USER: bridge
       MQTT_PW:   "${BRIDGE_PW:-bridge-dev-pass}"
       JWT_SECRET: "${JWT_SECRET:-}"                        # 비우면 앱이 무작위로 만든다
